@@ -309,7 +309,7 @@
         <label for="p-stt-vocab">Словарь STT (необязательно) {@html tip("Редкие слова, имена, ники артистов и термины, которые распознаватель часто путает. Через запятую, точку с запятой или с новой строки; строки с # — комментарии. Работает с ElevenLabs Scribe (v2+), Google Gemini и OpenAI.")}</label>
         <textarea id="p-stt-vocab" rows="3" maxlength="8192"
           value={profile.stt_vocabulary || ""}
-          placeholder="Например: Teppo, Теппо, My Mix, WLED"
+          placeholder="Например: Теппо, My Mix, WLED"
           oninput={(e) => onedit({ stt_vocabulary: e.currentTarget.value })}></textarea>
         <small class="meta">Через запятую, «;» или с новой строки (строки с # игнорируются). До 100 терминов.</small>
       </div>
