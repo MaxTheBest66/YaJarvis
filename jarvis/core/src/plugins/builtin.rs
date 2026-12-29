@@ -225,6 +225,14 @@ impl Builtin {
             .map_err(|_| "Провайдер не ответил вовремя".to_string())?
     }
 
+    /// Открыть WebSocket для потокового распознавания речи (`elevenlabs`, `gemini`).
+    pub async fn stt_socket(&self, key: &str, model: &str, language: &str, timeout: Duration) -> Result<jarvis_cloud::Socket, String> {
+        let Self::Cloud(cloud) = self else { return Err("Провайдер не поддерживает потоковое распознавание".into()) };
+        let network = (cloud.services)("network".into(), Value::Null).await?;
+        tokio::time::timeout(timeout, cloud.provider.stt_socket(key, &network, model, language)).await
+            .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+    }
+
     /// Execute an in-process streaming LLM request, forwarding text deltas as they arrive.
     pub fn request_stream<'a>(
         &'a self,

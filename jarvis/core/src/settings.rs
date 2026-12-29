@@ -420,6 +420,9 @@ pub struct Profile {
     pub llm_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub llm_plugin: String,
+    /// Уровень размышлений текстовой модели Gemini (`""` / `"minimal"` — минимум по умолчанию, `"auto"` — по умолчанию модели, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gemini_thinking_level: String,
     pub tts_voice: String,
     pub tts_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -838,6 +841,17 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
         };
     }
     m
+}
+
+/// Потоковая облачная модель распознавания (WebSocket STT в «Своём пайплайне»).
+/// Возвращает имя модели, если выбран потоковый режим, иначе `None` (идёт пакетный STT).
+pub fn streaming_cloud_stt_model<'a>(engine: &str, configured: &'a str) -> Option<&'a str> {
+    let m = configured.trim();
+    match engine {
+        "elevenlabs" if m.contains("realtime") || m.ends_with("_live") => Some(m),
+        "gemini" if m.contains("live") => Some(m),
+        _ => None,
+    }
 }
 
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
@@ -2449,5 +2463,21 @@ mod stt_model_tests {
         assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
+    }
+
+    #[test]
+    fn streaming_cloud_stt_model_matches_supported_models() {
+        use super::streaming_cloud_stt_model as s;
+        assert_eq!(s("elevenlabs", "scribe_v2_realtime"), Some("scribe_v2_realtime"));
+        assert_eq!(s("elevenlabs", " scribe_v3_live "), Some("scribe_v3_live"));
+        assert_eq!(s("elevenlabs", "scribe_v2"), None);
+        assert_eq!(s("elevenlabs", "scribe_v3"), None);
+        assert_eq!(s("elevenlabs", ""), None);
+        assert_eq!(s("gemini", "gemini-transcribe-live-1"), Some("gemini-transcribe-live-1"));
+        assert_eq!(s("gemini", "gemini-3.5-transcribe-live"), Some("gemini-3.5-transcribe-live"));
+        assert_eq!(s("gemini", "gemini-3.5-transcribe"), None);
+        assert_eq!(s("gemini", "gemini-transcribe-1"), None);
+        assert_eq!(s("gemini", ""), None);
+        assert_eq!(s("openai", "gpt-4o-mini-transcribe"), None);
     }
 }
