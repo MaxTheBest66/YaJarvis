@@ -238,6 +238,14 @@ async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoi
     }
     Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
 }
+fn allows_llm_to_tts_stream(tts_engine: &str, gemini_allowed: bool, gemini_enabled: bool) -> bool {
+    match tts_engine {
+        "none" => false,
+        "gemini" => gemini_allowed && gemini_enabled,
+        _ => true,
+    }
+}
+
 fn tts_voice(context:&Context)->&str{
     let provider=context.profile.effective_tts_engine();
     if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""}
@@ -843,8 +851,13 @@ impl Classic {
                     };
                     let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES);
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
-                    // поэтому при озвучке через Gemini не дробим поток LLM на несколько TTS-вызовов.
-                    let stream_llm_to_tts = !matches!(context.profile.effective_tts_engine(), "none" | "gemini");
+                    // поэтому потоковый LLM→TTS включается только двумя флагами: разрешением
+                    // в настройках ключа Gemini и переключателем в профиле ассистента.
+                    let stream_llm_to_tts = allows_llm_to_tts_stream(
+                        context.profile.effective_tts_engine(),
+                        context.settings.gemini_tts_stream_allowed,
+                        context.profile.gemini_tts_stream,
+                    );
                     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
                     let llm_tx = stream_llm_to_tts.then_some(delta_tx);
 
@@ -1454,7 +1467,9 @@ impl Classic {
                 .await;
         }
         if provider == "gemini" {
-            return self.speak_gemini(context, text, generation).await;
+            self.speak_gemini(context, text, generation).await?;
+            *frames_sent += 1;
+            return Ok(());
         }
         self.check_prompt_access()?;
         let voice = tts_voice(context);
@@ -2708,5 +2723,16 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gemini_tts_stream_requires_both_global_and_profile_flags() {
+        assert!(!super::allows_llm_to_tts_stream("none", true, true));
+        assert!(super::allows_llm_to_tts_stream("openai", false, false));
+        assert!(super::allows_llm_to_tts_stream("elevenlabs", false, false));
+        assert!(!super::allows_llm_to_tts_stream("gemini", false, false));
+        assert!(!super::allows_llm_to_tts_stream("gemini", false, true));
+        assert!(!super::allows_llm_to_tts_stream("gemini", true, false));
+        assert!(super::allows_llm_to_tts_stream("gemini", true, true));
     }
 }
