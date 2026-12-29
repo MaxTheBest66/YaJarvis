@@ -1,7 +1,7 @@
 name: Tests
 on:
   push:
-    branches: [main, rust]
+    branches: [main, rust, 'preview-build/core-cloud-streaming-stt']
   pull_request:
 permissions:
   contents: read
