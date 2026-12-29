@@ -1091,9 +1091,9 @@ impl Runtime {
         }
     }
     /// Потоковое WebSocket-распознавание речи (`elevenlabs`, `gemini`). Умеет только встроенный провайдер.
-    pub async fn stt_socket(&self, key: &str, model: &str, language: &str, timeout: Duration) -> Result<jarvis_cloud::Socket, String> {
+    pub async fn stt_socket(&self, key: &str, model: &str, language: &str, keyterms: &[String], timeout: Duration) -> Result<jarvis_cloud::Socket, String> {
         match self {
-            Self::Builtin(b) => b.stt_socket(key, model, language, timeout).await,
+            Self::Builtin(b) => b.stt_socket(key, model, language, keyterms, timeout).await,
             _ => Err("Провайдер не поддерживает потоковое распознавание".into()),
         }
     }

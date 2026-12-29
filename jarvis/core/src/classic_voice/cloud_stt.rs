@@ -25,12 +25,16 @@ fn pcm_le_bytes(pcm: &[i16]) -> Vec<u8> {
     out
 }
 
-fn gemini_setup_payload(model: &str) -> Value {
+fn gemini_setup_payload(model: &str, keyterms: &[String]) -> Value {
+    let mut transcription = json!({ "languageCodes": [] });
+    if !keyterms.is_empty() {
+        transcription["customVocabulary"] = json!(keyterms);
+    }
     json!({
         "setup": {
             "model": format!("models/{model}"),
             "generationConfig": { "responseModalities": ["TEXT"] },
-            "inputAudioTranscription": { "languageCodes": [] }
+            "inputAudioTranscription": transcription
         }
     })
 }
@@ -88,10 +92,11 @@ async fn run_elevenlabs(
     if key.is_empty() {
         return Err("Нет ключа ElevenLabs".into());
     }
+    let keyterms = crate::settings::parse_stt_vocabulary(&context.profile.stt_vocabulary);
     let ws = context
         .host
         .provider("elevenlabs")?
-        .stt_socket(key, model, &context.settings.language, CLOUD_OPEN_TIMEOUT)
+        .stt_socket(key, model, &context.settings.language, &keyterms, CLOUD_OPEN_TIMEOUT)
         .await?;
     run_scribe_ws(ws, input, queue).await
 }
@@ -104,14 +109,16 @@ async fn run_gemini(
 ) -> Result<Outcome, String> {
     let provider = context.host.provider("gemini")?;
     let language = context.settings.language.clone();
+    let keyterms = crate::settings::parse_stt_vocabulary(&context.profile.stt_vocabulary);
     let ws = super::with_gemini_key(&context.gemini(), model, |key| {
         let provider = provider.clone();
         let language = language.clone();
+        let keyterms = keyterms.clone();
         async move {
             let mut ws = provider
-                .stt_socket(&key, model, &language, CLOUD_OPEN_TIMEOUT)
+                .stt_socket(&key, model, &language, &keyterms, CLOUD_OPEN_TIMEOUT)
                 .await?;
-            let setup = gemini_setup_payload(model);
+            let setup = gemini_setup_payload(model, &keyterms);
             ws.send(Message::Text(setup.to_string().into()))
                 .await
                 .map_err(|e| format!("Gemini STT setup send: {e}"))?;
@@ -601,9 +608,16 @@ mod tests {
 
     #[test]
     fn gemini_setup_payload_enables_multilingual_auto_detection() {
-        let setup = gemini_setup_payload("gemini-transcribe-live-1");
+        let setup = gemini_setup_payload("gemini-transcribe-live-1", &[]);
         assert_eq!(setup["setup"]["model"], "models/gemini-transcribe-live-1");
         assert_eq!(setup["setup"]["generationConfig"]["responseModalities"], json!(["TEXT"]));
         assert_eq!(setup["setup"]["inputAudioTranscription"]["languageCodes"], json!([]));
+        assert!(setup["setup"]["inputAudioTranscription"].get("customVocabulary").is_none());
+
+        let with_vocab = gemini_setup_payload("gemini-3.5-transcribe-live", &["Teppo".into(), "Теппо".into()]);
+        assert_eq!(
+            with_vocab["setup"]["inputAudioTranscription"]["customVocabulary"],
+            json!(["Teppo", "Теппо"])
+        );
     }
 }
