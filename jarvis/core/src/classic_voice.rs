@@ -3,6 +3,7 @@ use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Jou
 use std::{future::Future,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
 use tokio::sync::mpsc;
 use serde_json::{Value,json};
+mod cloud_stt;
 mod streaming;
 use streaming::{Candidate, Recognition};
 
@@ -30,7 +31,7 @@ pub struct Classic {
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
 }
 enum Speech { Say(String), Result(crate::deferred::Delivery) }
-struct Context {
+pub(super) struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
     speaker:Option<crate::bio::Speaker>,
@@ -82,7 +83,7 @@ fn gemini_tts_body(text:&str,voice:&str)->Value{
     })
 }
 /// Чем сходить за распознаванием или синтезом Gemini.
-struct GeminiVoice<'a> {
+pub(super) struct GeminiVoice<'a> {
     host:&'a Host,settings:&'a Settings,
     pool:Option<&'a crate::gemini_pool::GeminiPool>,
     proxy:Option<&'a crate::vpn::Proxy>,
@@ -90,7 +91,7 @@ struct GeminiVoice<'a> {
     access:Option<&'a crate::plugins::dialog_access::PromptAccess>,
 }
 impl Context {
-    fn gemini(&self)->GeminiVoice<'_>{
+    pub(super) fn gemini(&self)->GeminiVoice<'_>{
         GeminiVoice{host:&self.host,settings:&self.settings,pool:self.gemini_pool.as_deref(),proxy:self.proxy.as_deref(),access:self.prompt_access.as_ref()}
     }
 }
@@ -188,7 +189,7 @@ async fn gemini_voice_request(context:&GeminiVoice<'_>,op:&str,model:&str,body:V
     }).await
 }
 /// Сходить в Gemini ключом, у которого ещё есть лимит; кончился — следующим.
-async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
+pub(super) async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
     crate::llm::check_prompt_access(context.access)?;
     let all_keys=crate::gemini_pool::effective_keys(&context.settings.gemini_keys,&context.settings.gemini_key);
     if all_keys.is_empty(){return Err("Добавьте ключ Gemini в «Подключениях»".into());}
@@ -238,6 +239,14 @@ async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoi
     }
     Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
 }
+fn allows_llm_to_tts_stream(tts_engine: &str, gemini_allowed: bool, gemini_enabled: bool) -> bool {
+    match tts_engine {
+        "none" => false,
+        "gemini" => gemini_allowed && gemini_enabled,
+        _ => true,
+    }
+}
+
 fn tts_voice(context:&Context)->&str{
     let provider=context.profile.effective_tts_engine();
     if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""}
@@ -273,7 +282,9 @@ impl Classic {
         let context_access=prompt_access.clone();
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
+        let stt_engine = profile.effective_stt_engine();
+        let streaming_stt = crate::settings::streaming_cloud_stt_model(stt_engine, &profile.stt_model).is_some()
+            || host.supports_streaming_stt(stt_engine);
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
         let single_reply = profile.single_reply;
         let history = opening.into_iter().map(|text| crate::llm::Turn {
@@ -425,6 +436,24 @@ impl Classic {
                     }
                     if actor.streaming_stt {
                         vad.expect_stream_echo(frames.echo_span(echo), &mut stream);
+                        if actor.sounding.load(Ordering::SeqCst) {
+                            if vad.feed_during_playback(&pcm, barge) {
+                                // Сохраняем 0.3 с preroll, но оставляем speaking=false, чтобы следующий кадр
+                                // открыл потоковый STT через обычный путь `started` (#384).
+                                vad.preroll = std::mem::take(&mut vad.speech);
+                                vad.speaking = false;
+                                vad.voiced_frames = 0;
+                                tasks.abort_all();
+                                actor.generation.fetch_add(1, Ordering::SeqCst);
+                                actor.interrupted.store(true, Ordering::SeqCst);
+                                actor.dialog.confirmed_speech(std::time::Instant::now());
+                            } else {
+                                stream.take();
+                                frames.clear();
+                            }
+                            continue;
+                        }
+                        vad.clear_playback_barge();
                     } else {
                         vad.expect_echo(actor.reply_echo.swap(0, Ordering::SeqCst));
                         if actor.sounding.load(Ordering::SeqCst) {
@@ -470,17 +499,27 @@ impl Classic {
                                     hearing.abort_all();
                                 }
                                 let engine = context.profile.effective_stt_engine();
-                                stream = match context.host.stt_stream_peer(engine) {
-                                    Some(link) => {
-                                        let mut turn = streaming::Turn::open(
-                                            link.peer, context.profile.stt_model.clone(),
-                                            context.settings.language.clone(), link.stream_lock,
-                                        );
-                                        // Capture already holds the pre-roll and current chunk.
-                                        turn.push(finished.first().unwrap_or(&vad.speech));
-                                        Candidate::Active(turn)
+                                stream = if let Some(model) = crate::settings::streaming_cloud_stt_model(engine, &context.profile.stt_model) {
+                                    let mut turn = streaming::Turn::open_cloud(
+                                        context.clone(),
+                                        engine.to_owned(),
+                                        model.to_owned(),
+                                    );
+                                    turn.push(finished.first().unwrap_or(&vad.speech));
+                                    Candidate::Active(turn)
+                                } else {
+                                    match context.host.stt_stream_peer(engine) {
+                                        Some(link) => {
+                                            let mut turn = streaming::Turn::open(
+                                                link.peer, context.profile.stt_model.clone(),
+                                                context.settings.language.clone(), link.stream_lock,
+                                            );
+                                            // Capture already holds the pre-roll and current chunk.
+                                            turn.push(finished.first().unwrap_or(&vad.speech));
+                                            Candidate::Active(turn)
+                                        }
+                                        None => Candidate::Unavailable,
                                     }
-                                    None => Candidate::Unavailable,
                                 };
                             } else if let Candidate::Active(turn) = &mut stream {
                                 turn.push(chunk);
@@ -519,7 +558,10 @@ impl Classic {
                             hearing.spawn(async move {
                                 let result = match finalizing {
                                     Some(result) => match result.await {
-                                        Ok(streaming::Outcome::Final(text)) => Recognition::Stream { text, deadline },
+                                        Ok(streaming::Outcome::Final(text)) => {
+                                            crate::lat::mark("STT готов");
+                                            Recognition::Stream { text: without_sound_tags(&text), deadline }
+                                        }
                                         Ok(streaming::Outcome::Wav) => Recognition::Other(me.recognize(&context, utt).await),
                                         Err(error) => Recognition::Other(Err(error)),
                                     },
@@ -843,8 +885,13 @@ impl Classic {
                     };
                     let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES);
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
-                    // поэтому при озвучке через Gemini не дробим поток LLM на несколько TTS-вызовов.
-                    let stream_llm_to_tts = !matches!(context.profile.effective_tts_engine(), "none" | "gemini");
+                    // поэтому потоковый LLM→TTS включается только двумя флагами: разрешением
+                    // в настройках ключа Gemini и переключателем в профиле ассистента.
+                    let stream_llm_to_tts = allows_llm_to_tts_stream(
+                        context.profile.effective_tts_engine(),
+                        context.settings.gemini_tts_stream_allowed,
+                        context.profile.gemini_tts_stream,
+                    );
                     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
                     let llm_tx = stream_llm_to_tts.then_some(delta_tx);
 
@@ -1373,13 +1420,20 @@ impl Classic {
 
     /// Gemini: один запрос на весь ответ (лимит там по запросам), звук идёт потоком.
     /// Модель без потока отвечает целиком.
-    async fn speak_gemini(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
+    async fn speak_gemini<'a>(
+        &'a self,
+        context: &Context,
+        text: &str,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
         self.check_prompt_access()?;
         let model = tts_model(context);
         let fail = |why: &str| self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, why);
         let mut refused = None;
         if streams(model) {
-            match self.speak_stream(context, model, text, generation).await {
+            match self.speak_stream(context, model, text, generation, sounding, frames_sent).await {
                 Ok(()) => return Ok(()),
                 // Минуту уже промолчали: вторую на обычный запрос не тратим.
                 Err(why) if why.contains("вовремя") => return Err(fail(&why)),
@@ -1397,31 +1451,77 @@ impl Classic {
             stream_refused(model, &why);
         }
         crate::lat::mark("TTS: синтез готов, отдаю в плеер");
-        let _sounding = Sounding::new(&self.sounding);
-        self.play_samples(samples, generation).await.map(|_| ())
+        for chunk in samples.chunks(1200) {
+            if !self.send_pcm_frame(chunk.to_vec(), generation, sounding, frames_sent).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Озвучить ответ потоком Gemini. Ошибка — не прозвучало ничего, и ответ можно попросить целиком.
-    async fn speak_stream(&self,context:&Context,model:&str,text:&str,generation:u64)->Result<(),String>{
-        let (sound,mut pieces)=mpsc::unbounded_channel();
-        let gemini=context.gemini();
-        let body=gemini_stream_body(model,text,tts_voice(context),None);
-        self.play_stream(async move{gemini_stream(&gemini,model,body,Duration::from_secs(60),&sound).await},&mut pieces,generation).await
+    async fn speak_stream<'a>(
+        &'a self,
+        context: &Context,
+        model: &str,
+        text: &str,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        let (sound, mut pieces) = mpsc::unbounded_channel();
+        let gemini = context.gemini();
+        let body = gemini_stream_body(model, text, tts_voice(context), None);
+        self.play_stream_into(
+            async move { gemini_stream(&gemini, model, body, Duration::from_secs(60), &sound).await },
+            &mut pieces,
+            generation,
+            sounding,
+            frames_sent,
+        )
+        .await
     }
+
+    #[cfg(test)]
+    async fn play_stream(
+        &self,
+        make: impl Future<Output = Result<Result<(), String>, String>>,
+        pieces: &mut mpsc::UnboundedReceiver<Vec<i16>>,
+        generation: u64,
+    ) -> Result<(), String> {
+        let mut sounding = None;
+        let mut frames_sent = 0usize;
+        self.play_stream_into(make, pieces, generation, &mut sounding, &mut frames_sent).await
+    }
+
     /// Отдавать в плеер куски, пока запрос `make` их присылает. Ответ перебили — запрос отменяется.
-    async fn play_stream(&self,make:impl Future<Output=Result<Result<(),String>,String>>,pieces:&mut mpsc::UnboundedReceiver<Vec<i16>>,generation:u64)->Result<(),String>{
-        let play=async{
-            let mut sounding=None;
-            while let Some(pcm)=pieces.recv().await{
-                sounding.get_or_insert_with(||{crate::lat::mark("TTS: первый звук, отдаю в плеер");Sounding::new(&self.sounding)});
-                if !matches!(self.play_samples(pcm,generation).await,Ok(Some(_))){return Err(None);}
+    async fn play_stream_into<'a>(
+        &'a self,
+        make: impl Future<Output = Result<Result<(), String>, String>>,
+        pieces: &mut mpsc::UnboundedReceiver<Vec<i16>>,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        let play = async {
+            while let Some(pcm) = pieces.recv().await {
+                for chunk in pcm.chunks(1200) {
+                    match self.send_pcm_frame(chunk.to_vec(), generation, sounding, frames_sent).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(None),
+                        Err(e) => return Err(Some(e)),
+                    }
+                }
             }
             Ok(())
         };
-        match tokio::try_join!(async{make.await.map_err(Some)},play){
-            Ok((Err(why),()))=>{log::warn!("озвучка: конец ответа не прозвучал ({why})");Ok(())}
-            Ok(_)|Err(None)=>Ok(()),
-            Err(Some(why))=>Err(why),
+        match tokio::try_join!(async { make.await.map_err(Some) }, play) {
+            Ok((Err(why), ())) => {
+                log::warn!("озвучка: конец ответа не прозвучал ({why})");
+                Ok(())
+            }
+            Ok(_) | Err(None) => Ok(()),
+            Err(Some(why)) => Err(why),
         }
     }
 
@@ -1454,7 +1554,7 @@ impl Classic {
                 .await;
         }
         if provider == "gemini" {
-            return self.speak_gemini(context, text, generation).await;
+            return self.speak_gemini(context, text, generation, sounding, frames_sent).await;
         }
         self.check_prompt_access()?;
         let voice = tts_voice(context);
