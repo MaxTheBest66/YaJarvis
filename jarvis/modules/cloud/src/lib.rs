@@ -27,7 +27,6 @@ impl Provider {
         self.socket_for(key,network,None).await
     }
     pub async fn socket_for(&self,key:&str,network:&Value,session:Option<&Value>)->Result<Socket,String>{
-        use tokio_tungstenite::tungstenite::{handshake::{client::generate_key,derive_accept_key},protocol::{Role,WebSocketConfig}};
         if key.is_empty() || key.len()>4096 || key.bytes().any(|b|b<33 || b>126){return Err("Неверный API-ключ".into());}
         let secret=if self.id=="elevenlabs"{
             let session=session.filter(|s|s.is_object()).ok_or("Нужны настройки ElevenLabs Realtime")?;
@@ -43,6 +42,36 @@ impl Provider {
         };
         let mut url=self.base.join(path).map_err(|_|"Неверный адрес провайдера")?;
         if self.id=="gemini"{url.query_pairs_mut().append_pair("key",key);}
+        self.connect_ws(url, key, secret.as_deref(), network).await
+    }
+    pub async fn stt_socket(&self, key: &str, network: &Value, model: &str, language: &str) -> Result<Socket, String> {
+        if key.is_empty() || key.len() > 4096 || key.bytes().any(|b| b < 33 || b > 126) {
+            return Err("Неверный API-ключ".into());
+        }
+        let url = match self.id {
+            #[cfg(feature = "elevenlabs")]
+            "elevenlabs" => scribe_stt_url(&self.base, model, language)?,
+            #[cfg(feature = "gemini")]
+            "gemini" => {
+                if !segment_valid(model) {
+                    return Err("Неверная модель STT".into());
+                }
+                let mut url = self
+                    .base
+                    .join("ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+                    .map_err(|_| "Неверный адрес провайдера")?;
+                url.query_pairs_mut().append_pair("key", key);
+                url
+            }
+            _ => {
+                let _ = (model, language);
+                return Err("Провайдер не поддерживает потоковое распознавание".into());
+            }
+        };
+        self.connect_ws(url, key, None, network).await
+    }
+    async fn connect_ws(&self, url: reqwest::Url, key: &str, bearer: Option<&str>, network: &Value) -> Result<Socket, String> {
+        use tokio_tungstenite::tungstenite::{handshake::{client::generate_key,derive_accept_key},protocol::{Role,WebSocketConfig}};
         let via_vpn = network["socks"].as_str().is_some();
         let build_ws = |c: reqwest::Client| {
             let nonce = generate_key();
@@ -55,7 +84,7 @@ impl Provider {
                 .header("Sec-WebSocket-Key", nonce);
             let request = if self.id == "gemini" {
                 request
-            } else if let Some(secret) = secret.as_deref() {
+            } else if let Some(secret) = bearer {
                 request.bearer_auth(secret)
             } else {
                 self.authenticate(request, key)
@@ -1765,6 +1794,46 @@ mod gemini_tests {
     }
 }
 
+#[cfg(feature = "elevenlabs")]
+fn scribe_language_code(language: &str) -> Option<String> {
+    let trimmed = language.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "auto" {
+        return None;
+    }
+    let subtag = trimmed.split(['-', '_']).next().unwrap_or("");
+    if (2..=3).contains(&subtag.len()) && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(subtag.to_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "elevenlabs")]
+fn scribe_stt_url(base: &reqwest::Url, model: &str, language: &str) -> Result<reqwest::Url, String> {
+    if !segment_valid(model) {
+        return Err("Неверная модель STT".into());
+    }
+    let mut url = base
+        .join("v1/speech-to-text/realtime")
+        .map_err(|_| "Неверный адрес провайдера")?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("model_id", model);
+        qp.append_pair("audio_format", "pcm_16000");
+        qp.append_pair("commit_strategy", "manual");
+        if model == "scribe_v3_live" {
+            // Scribe v3 Live поддерживает multilang_mode: держит основной язык и переходит на другие внутри фразы.
+            if let Some(code) = scribe_language_code(language) {
+                qp.append_pair("language_code", &code);
+            }
+            qp.append_pair("multilang_mode", "true");
+        }
+        // Для scribe_v2_realtime опускаем language_code (и не шлём multilang_mode),
+        // чтобы модель сама распознавала разные языки в одном запросе.
+    }
+    Ok(url)
+}
+
 #[cfg(all(test,feature="openai"))]
 mod tests {
     use super::*;
@@ -2149,5 +2218,33 @@ mod tests {
             assert!(rx.try_recv().is_err());
             server.await.unwrap();
         }
+    }
+
+    #[cfg(feature = "elevenlabs")]
+    #[test]
+    fn scribe_stt_url_formats_query_params() {
+        let base = reqwest::Url::parse("https://api.elevenlabs.io/").unwrap();
+        let u_v2 = super::scribe_stt_url(&base, "scribe_v2_realtime", "ru").unwrap();
+        let q_v2: std::collections::HashMap<_, _> = u_v2.query_pairs().into_owned().collect();
+        assert_eq!(u_v2.path(), "/v1/speech-to-text/realtime");
+        assert_eq!(q_v2.get("model_id").map(String::as_str), Some("scribe_v2_realtime"));
+        assert_eq!(q_v2.get("audio_format").map(String::as_str), Some("pcm_16000"));
+        assert_eq!(q_v2.get("commit_strategy").map(String::as_str), Some("manual"));
+        assert!(!q_v2.contains_key("language_code"));
+        assert!(!q_v2.contains_key("multilang_mode"));
+
+        let u_v3_ru = super::scribe_stt_url(&base, "scribe_v3_live", "ru").unwrap();
+        let q_v3_ru: std::collections::HashMap<_, _> = u_v3_ru.query_pairs().into_owned().collect();
+        assert_eq!(q_v3_ru.get("model_id").map(String::as_str), Some("scribe_v3_live"));
+        assert_eq!(q_v3_ru.get("language_code").map(String::as_str), Some("ru"));
+        assert_eq!(q_v3_ru.get("multilang_mode").map(String::as_str), Some("true"));
+
+        let u_v3_auto = super::scribe_stt_url(&base, "scribe_v3_live", "").unwrap();
+        let q_v3_auto: std::collections::HashMap<_, _> = u_v3_auto.query_pairs().into_owned().collect();
+        assert_eq!(q_v3_auto.get("model_id").map(String::as_str), Some("scribe_v3_live"));
+        assert!(!q_v3_auto.contains_key("language_code"));
+        assert_eq!(q_v3_auto.get("multilang_mode").map(String::as_str), Some("true"));
+
+        assert!(super::scribe_stt_url(&base, "bad model/name", "ru").is_err());
     }
 }
